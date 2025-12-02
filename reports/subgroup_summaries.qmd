@@ -1,0 +1,66 @@
+---
+title: Summary of subgroup variables
+format: html
+---
+
+```{r global_options_sum,include=FALSE}
+knitr::opts_chunk$set(
+  fig.width = 1.62 * 4, fig.height = 4, cache = FALSE,
+  echo = FALSE, warning = FALSE, message = FALSE, include = TRUE
+)
+# 
+library(targets)
+tar_load_globals()
+setup_globals()
+library(tidyverse)
+library(tidybayes)
+library(bayesplot)
+library(here)
+library(knitr)
+library(brms)
+library(loo)
+library(dplyr)
+options(width = 120)
+color_scheme_set("darkgray")
+theme_set(theme_bw(12))
+```
+
+```{r}
+##store <- tar_config_get("store")
+tar_load(munged_data) ## , meta=tar_meta(targets_only=TRUE, store=store))
+include_cols <- setdiff( names(munged_data), c("usubjid", "aval"))
+# 
+tmp <- select(munged_data, all_of(include_cols))
+tmp2 <- tmp |>
+  mutate(studyid_trt = sprintf("%s-%s", studyid, trt))
+
+```
+
+## Overview of missing subgroup variables
+
+```{r fig.width=10, fig.height=10}
+naniar::vis_miss(tmp)
+```
+
+## Subgroup variables by study
+```{r}
+tab1 <- tableone::CreateTableOne(
+  strata = "studyid", test = FALSE, smd = FALSE,
+  data = tmp
+)
+out <- capture.output(xx1 <- print(tab1, missing=TRUE))
+knitr::kable(xx1)
+
+```
+
+## Subgroup variables by study and treatment
+
+```{r}
+tab2 <- tableone::CreateTableOne(
+  strata = "studyid_trt", test = FALSE, smd = FALSE,
+  data = tmp2
+)
+out <- capture.output(xx2 <- print(tab2, missing=TRUE))
+knitr::kable(xx2)
+
+```
