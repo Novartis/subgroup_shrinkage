@@ -1,0 +1,519 @@
+---
+title: Subgroup analyses report
+format: html
+params:
+  effect: "auto"
+---
+
+```{r global_options,include=FALSE}
+knitr::opts_chunk$set(
+  fig.width = 1.62 * 4, fig.height = 4, cache = FALSE,
+  echo = FALSE, warning = FALSE, message = FALSE, include = TRUE
+)
+# 
+library(targets)
+targets::tar_load_globals()
+setup_globals()
+library(tidyverse)
+library(tidybayes)
+library(bayesplot)
+library(here)
+library(knitr)
+library(brms)
+library(loo)
+library(dplyr)
+options(width = 120)
+color_scheme_set("darkgray")
+theme_set(theme_bw(12))
+library(gt)
+gt_format <- function(x, decimals = 2) {
+  x |>	  
+    fmt_number(decimals = decimals, where(is.numeric)) |>
+    fmt_integer(where(is.integer)) |>
+    opt_interactive(
+      page_size_default = 25,
+      use_text_wrapping = TRUE,
+      use_compact_mode = TRUE,
+      use_page_size_select = TRUE,
+      use_filters = TRUE
+    )
+}
+if(!exists("params")) {
+  params <- list(effect="auto")
+}
+```
+
+# Dataset: `r stringr::str_remove(analysis, "_analysis$")`
+# Effect measure: `r params$effect`
+
+# Models
+
+- `strat_naive`: For each subgroup a separate model is estimated for
+  every level of the subgroup.
+- `strat_shrink*`: For each subgroup a separate mode is estimated with
+  a hierarchical model over the subgroup levels.
+- `global_r2d2`: Global model for all subgroups which uses fixed
+  effects as prognostic and predicitve covariates. The prior estimates
+  essentially the global variance which is split via a dirichlet model
+  to each parameer of the model. The global variance is set in
+  relation to the sampling standard deviation in a normal case, which
+  is in the setting of a constant hazard model on the log scale about
+  unity.
+- `global_r2d2m2`: extension of the R2D2 prior to hierarchical
+  models. In this case all prognostic and predictive effects are
+  modelled random via a hierarchical model subject to the R2D2M2
+  shrinkage accordingly. See the respective paper
+  https://doi.org/10.1214/23-EJS2136 from Paul.
+
+# Ranking
+
+Rankings is based on first scoring the predictive distribution
+forecast using the scaled CRPS, see
+<https://doi.org/10.48550/arXiv.1912.05642>. In addition the CRPS, see
+
+<https://doi.org/10.1198/016214506000001437>, is also
+calculated. However, since the predictive distributions invariably
+variy in their uncertainty scale per subgroup due to the varying
+sample size, the SCRPS is used to sort results by default. 
+
+```{r fig.width=10, fig.height=25}
+
+
+tar_load(ranks)
+
+effects <- ranks$group_level |>
+  filter(rep == 1) |>
+  mutate(pred_study = predicted_studyid) |>
+  as_tibble()
+
+
+tar_load(overall)
+
+endpoint_family <- family(overall[[1]])
+endpoint_family_str <- endpoint_family$family
+
+if(!exists("params")) {
+  params <- list(effect="auto")
+}
+
+if(params$effect == "auto") {
+  std_effect <- endpoint_effects(endpoint_family)[1]
+} else {
+  std_effect <- params$effect
+}
+
+all_effects <- unique(ranks$group_level$effect)
+if(str_starts(std_effect, "surv_delta") && !(std_effect %in% all_effects)) {
+  ## the effect is not in the available set of effects... fix it
+  std_effect <- grep("^surv_delta", all_effects, value=TRUE)[1]
+}
+  
+effects_mean <- ranks$mean |>
+  filter(effect == std_effect)
+
+effects_mean_group <- ranks$mean_group  |>
+  filter(effect == std_effect)
+
+effects_mean |>
+  arrange(metric, score_rank) |>
+  gt() |>
+  gt_format(3)
+
+if(FALSE) {
+effects_group <- effects_mean_group |>
+  left_join(select(effects_mean, model_label,
+                   overall_scoremean=mean, 
+                   overall_scorerank=score_rank), by="model_label" ) |>
+  relocate(overall_scoremean, overall_scorerank)
+
+effects_group |> 
+  arrange(metric, overall_scorerank, group) |>
+  gt() |>
+  gt_format(3)
+}
+
+```
+
+
+Since the data from each case is independent of the other, we can
+actually make the benchmarking go over both cases. So now we score for
+each subgroup and method over both cases the CRPS scores. Then we rank
+the results by subgroup over the data from the subgroup levels of each
+case. This makes every method ranked twice (one for each case).
+
+```{r}
+#| eval: false
+ranks$mean |>
+  arrange(metric, effect, score_rank) |>
+  gt() |>
+  gt_format()
+```
+
+# Treatment effect by study
+
+```{r fig.width=8, fig.height=8}
+tar_load(studies)
+
+if("value_se" %in% names(ranks$group_level)) {
+  ## No standard error defined yet for TTE summaries... add this
+  study_effects <- ranks$group_level |>
+    filter(model_label=="pool_overall/base/use", effect == std_effect) |>
+    filter(model_studies == "1" | (model_studies == "2" &  predicted_studyid == "1") ) |>
+  mutate(study=factor(as.integer(predicted_studyid), 1:length(studies), paste0(studies, " (", 1:length(studies), ")")))
+  
+  ggplot(study_effects, aes(value, group_level, colour=study)) +
+    geom_vline(xintercept=0, linetype=2) +
+    geom_pointrange(aes(xmin=value-1.96 * value_se, xmax=value+1.96 * value_se), position=position_dodge(width=0.4)) +
+    facet_wrap(~group, scales="free_y") +
+    ylab(paste("Treatment effect", std_effect)) +
+    theme(legend.position="bottom")
+}
+
+```
+
+# Scoring CRPS
+
+```{r fig.width=6, fig.height=4}
+pl_crps <- effects |>
+  filter(effect == std_effect, metric == "crps_sr") |>
+  mutate(model_label = str_replace(model_label, "_", "\\\n")) |>
+  ggplot(aes(x = model_label, y = score, fill = case)) +
+  geom_boxplot() +
+  scale_fill_brewer(type = "qual", palette = 2) +
+  ## coord_cartesian(ylim=c(-0.5, 0)) +
+  ylab(paste("CRPS for", std_effect)) +
+  xlab("Model") +
+  theme(
+    strip.text.y.right = element_text(angle = 0),
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1)
+  ) +
+  ggtitle("Out-of-sample CRPS", "Scores split by case")
+pl_crps
+
+```
+
+```{r fig.width=6, fig.height=8}
+pl_crps_predstudy <- effects |>
+  filter(effect == std_effect, metric == "crps_sr") |>
+  mutate(model_label = str_replace(model_label, "_", "\\\n")) |>
+  ggplot(aes(x = model_label, y = score, fill = case)) +
+  geom_boxplot() +
+  facet_grid(pred_study ~ ., labeller = label_both) +
+  scale_fill_brewer(type = "qual", palette = 2) +
+  ## coord_cartesian(ylim=c(-0.5, 0)) +
+  ylab(paste("CRPS for", std_effect)) +
+  xlab("Model") +
+  theme(
+    strip.text.y.right = element_text(angle = 0),
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1)
+  ) +
+  ggtitle("Out-of-sample CRPS", "Scores split by case")
+pl_crps_predstudy
+```
+
+```{r fig.width=6, fig.height=8}
+pl_crps_pool <- effects |>
+  filter(effect == std_effect,
+         model_label %in% c("pool_overall/base/use", "strat_naive/base/use", "shrink_r2d2/high/use"),
+         metric == "crps_sr") |>
+  mutate(model = str_replace(model_label, "_", "\\\n")) |>
+  ggplot(aes(x = pred_study, y = score, fill = case)) +
+  geom_boxplot() +
+  facet_grid(model ~ ., labeller = label_both) +
+  scale_fill_brewer(type = "qual", palette = 2) +
+  ## coord_cartesian(ylim=c(-0.5, 0)) +
+  ylab(paste("CRPS for", std_effect)) +
+  xlab("Predicted study") +
+  theme(
+    strip.text.y.right = element_text(angle = 0)
+    ## ,axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)
+  ) +
+  ggtitle("Out-of-sample CRPS", "Scores split by case")
+pl_crps_pool
+```
+
+# Scoring SCRPS
+
+```{r fig.width=6, fig.height=4}
+pl_scrps <- effects |>
+  filter(effect == std_effect,
+         metric == "scrps") |>
+  mutate(model_label = str_replace(model_label, "_", "\\\n")) |>
+  ggplot(aes(x = model_label, y = score, fill = case)) +
+  geom_boxplot() +
+  scale_fill_brewer(type = "qual", palette = 2) +
+  ## coord_cartesian(ylim=c(-0.5, 0)) +
+  ylab(paste("SCRPS for", std_effect)) +
+  xlab("Model") +
+  theme(
+    strip.text.y.right = element_text(angle = 0),
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1)
+  ) +
+  ggtitle("Out-of-sample SCRPS", "Scores split by case")
+pl_scrps
+
+```
+
+```{r fig.width=6, fig.height=8}
+pl_scrps_predstudy <- effects |>
+  filter(effect == std_effect,
+         metric == "scrps") |>
+  mutate(model_label = str_replace(model_label, "_", "\\\n")) |>
+  ggplot(aes(x = model_label, y = score, fill = case)) +
+  geom_boxplot() +
+  facet_grid(pred_study ~ ., labeller = label_both) +
+  scale_fill_brewer(type = "qual", palette = 2) +
+  ## coord_cartesian(ylim=c(-0.5, 0)) +
+  ylab(paste("SCRPS for", std_effect)) +
+  xlab("Model") +
+  theme(
+    strip.text.y.right = element_text(angle = 0),
+    axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1)
+  ) +
+  ggtitle("Out-of-sample SCRPS", "Scores split by case")
+pl_scrps_predstudy
+```
+
+```{r fig.width=6, fig.height=8}
+pl_scrps_pool <- effects |>
+  filter(effect == std_effect,
+         model_label %in% c("pool_overall/base/use", "strat_naive/base/use", "shrink_r2d2/high/use"),
+         metric == "scrps") |>
+  mutate(model = str_replace(model_label, "_", "\\\n")) |>
+  ggplot(aes(x = pred_study, y = score, fill = case)) +
+  geom_boxplot() +
+  facet_grid(model ~ ., labeller = label_both) +
+  scale_fill_brewer(type = "qual", palette = 2) +
+  ## coord_cartesian(ylim=c(-0.5, 0)) +
+  ylab(paste("SCRPS for", std_effect)) +
+  xlab("Predicted study") +
+  theme(
+    strip.text.y.right = element_text(angle = 0)
+    ## ,axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)
+  ) +
+  ggtitle("Out-of-sample SCRPS", "Scores split by case")
+pl_scrps_pool
+```
+
+# PIT diagnostics
+
+We are using each model to predict a treatment effect for defined
+subgroups. When comparing the predictive distribution to the actually
+observed value, we can calculate the probablity that the observed
+value exceeds the value of the predictive distribution which equals
+the probability mass below the observed value. This transformation is
+also known as the probability inverse transform (pit). The
+distribution of all the PITs should form a uniform distribution if the
+model is calibrated wrt to the data.
+
+```{r fig.width=6, fig.height=8}
+
+tar_load(scores)
+
+std_scores <- scores |>
+  filter(effect == std_effect, prediction_type == "out-of-sample")
+
+std_scores |>
+  filter(rep == 1, metric == "pit") |>
+  mutate(model = str_replace(model_label, "_", "\\\n")) |>
+  ggplot(aes(score)) +
+  facet_grid(model ~ case, labeller = label_both) +
+  geom_histogram(binwidth = 0.05) +
+  xlab("PIT") +
+  theme(
+    strip.text.y.right = element_text(angle = 0)
+    ## ,axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)
+  ) +
+  ggtitle(paste0("PIT for ", std_effect), "Histogram for replication 1 PITs")
+
+std_scores |>
+  filter(metric == "pit") |>
+  mutate(model = str_replace(model_label, "_", "\\\n")) |>
+  ggplot(aes(score, colour = factor(rep))) +
+  facet_grid(model ~ case, labeller = label_both) +
+  geom_density() +
+  xlab("PIT") +
+  theme(
+    strip.text.y.right = element_text(angle = 0)
+    ## ,axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1)
+  ) +
+  ggtitle(paste0("PIT for ", std_effect), "Density per replication")
+
+```
+
+# Effects
+
+```{r fig.width=10, fig.height=25}
+plot_effect_cmp <- function(effect_results, effect = std_effect) {
+  idx <- effect_results$effect == effect
+
+  effect_result <- effect_results[idx, ]
+
+  ## effect_result_comb <- left_join(effect_result,
+  ##                                subset(effect_result, group=="overall") |>
+  ##                                select(value_overall=value, case, model_label))
+
+  effect_result_overall <- subset(effect_result, group == "overall") |>
+    mutate(group = NULL, acase=case, case=NULL)
+
+  pl <- effect_result |>
+    ggplot(aes(y = paste(group_level, sep = " - "), colour = model_label, x = value, xmin = q2.5, xmax = q97.5)) +
+    facet_grid(group * pred_study ~ case, scales = "free_y", labeller = label_value) +
+    geom_vline(data = effect_result_overall, aes(xintercept = value), alpha = 0.6) +
+    geom_linerange(position = position_dodge(0.6)) +
+    geom_linerange(aes(xmin = q25, xmax = q75), position = position_dodge(0.6), alpha = 1.0, linewidth = 1.5) +
+    geom_point(shape = 2, size = 1.5, position = position_dodge(0.6), colour = "black") +
+    ## +
+    scale_color_brewer("Model", type = "qual", palette = 2) +
+    xlab(effect) +
+    ylab("Subgroup") +
+    theme(strip.text.y.right = element_text(angle = 0)) +
+    ##scale_linetype_discrete("Predicted trial\nreference") +
+    ggtitle("Model prediction interval with observed value as point", "Model fit and prediction data set differ by case\nInner thick/outer thin line interval corresponds to 50% / 95% CrI")
+
+  if (effect == "ahr") {
+    pl <- pl +
+      scale_x_log10(breaks = c(0.2, 0.4, 0.7, 1.0, 1.4, 2)) +
+      coord_cartesian(xlim = c(0.2, 2)) +
+      vline_at(v = 1, linetype = 2)
+  }
+  pl +
+    theme(legend.position="bottom")
+}
+
+pl_forest <- effects |>
+  filter(model_label %in% c("pool_overall/base/use", "strat_naive/base/use" ),
+         group %in% c("overall", "age_cat"),
+         metric == "pit") |>
+  plot_effect_cmp(effect = std_effect)
+##pl_forest
+
+## effect_results <- effects |>
+##    filter(model_label %in% c("pool_overall"))
+## effect <- std_effect
+```
+
+
+```{r  fig.width=8, fig.height=15}
+effectsF <- mutate(effects, model_label = relevel(factor(model_label), "strat_naive/base/use"))
+
+effectsF |>
+  filter(
+    model_label %in% c("strat_naive/base/use", "pool_overall/base/use"),
+    tolower(group) %in% tolower(c("overall", subgroups[1:2])),
+    metric == "pit"
+  ) |>
+  plot_effect_cmp(effect = std_effect)
+
+
+## find best and worst model per crps
+best_model_crps <- with(filter(effects_mean, metric == "crps_sr"), first(model_label, score_rank))
+worst_model_crps <- with(filter(effects_mean, metric == "crps_sr"), last(model_label, score_rank))
+
+## find the best group for the best model
+best_model_group_crps <-  effects |>
+  filter(model_label == best_model_crps, effect == std_effect, group != "overall", metric == "crps_sr") |>
+  summarize(group_crps=mean(score), .by=group) |>
+  with(first(group, rank(-group_crps)))
+
+## find the worst group for the worst model on one of the cases
+worst_model_group_crps <- effects |>
+  filter(model_label == worst_model_crps, effect == std_effect, group != "overall", metric == "crps_sr") |>
+  summarize(group_crps=mean(score), .by=group) |>
+  with(last(group, rank(-group_crps)))
+
+effectsF |>
+  filter(
+    model_label %in% unique(c(best_model_crps, worst_model_crps, "pool_overall/base/use", "strat_naive/base/use")),
+    tolower(group) %in% tolower(c("overall", best_model_group_crps, worst_model_group_crps)),
+    metric == "crps_sr"
+  ) |>
+  plot_effect_cmp(effect = std_effect)
+```
+
+Best model `r best_model_crps` has the best score on group `r best_model_group_crps`.
+
+Worst model `r worst_model_crps` has the worst score on group `r worst_model_group_crps`.
+
+
+```{r eval=FALSE,include=FALSE,fig.width=10, fig.height=25}
+pl_std_effect <- effects |>
+  filter(effect == std_effect, metric == "pit") |>
+  ggplot(aes(y = paste(group_level, model_label, case, sep = " - "), x = value, xmin = q2.5, xmax = q97.5)) +
+  facet_grid(group ~ ., scales = "free_y") +
+  vline_at(v = 1, linetype = 2) +
+  geom_linerange(position = position_dodge(0.6)) +
+  geom_linerange(aes(xmin = q25, xmax = q75), position = position_dodge(0.6), alpha = 1.0, linewidth = 1.5) +
+  ## stat_interval() +
+  geom_point() +
+  scale_color_brewer() +
+  xlab(std_effect) +
+  ylab("Subgroup - Model") +
+  theme(strip.text.y.right = element_text(angle = 0)) +
+  ggtitle("Model prediction interval with observed value as point", "subgroup level - analysis model - model fit->prediction study")
+pl_std_effect
+## ggsave("effects_ahr.pdf", pl_ahr, width=10, height=25)
+```
+
+
+# Models diagnostics
+
+```{r}
+tar_load(diags)
+all_diags <- diags |>
+  rowwise() |>
+  mutate(model_study = paste(model_studies, collapse = ",")) |>
+  ungroup() |>
+  mutate(analysis = str_replace(str_replace(str_remove(analysis, "_analysis"), "stratified", "strat"), "shrinkage", "shrink")) |>
+  select(-model_studies, -prediction_studies) |>
+  relocate(analysis, model_study, subgroup)
+
+## for the models which are fitted just once we only consider these in
+## these summaries once.
+all_diags |>
+  filter(
+    !(str_detect(analysis, "pool_overall") & subgroup != "overall"),
+    !(str_detect(analysis, "horseshoe") & subgroup != "overall"),
+    !(str_detect(analysis, "r2d2") & subgroup != "overall")
+  ) |>
+  summarize(
+    runs = n(),
+    divergencies = as.integer(sum(divergent_num)),
+    Pdivergencies = mean(divergent_num > 0),
+    large_rhat = as.integer(sum(rhat_max > 1.1)),
+    gmean_runtime = exp(mean(log(runtime))),
+    gmean_neff_ratio.lp__ = exp(mean(log(neff_ratio.lp__))),
+    .by = analysis
+  ) |>
+  gt() |>
+  gt_format()
+
+all_diags |>
+  arrange(desc(divergent_num)) |>
+  gt() |>
+  gt_format()
+```
+
+# Model priors & overall posteriors
+
+```{r}
+
+tar_load(priors)
+
+model_sums <- priors |>
+  filter(rep == 1) |>
+  unnest(model_studies) |>
+  filter(model_studies == 1)
+
+options(width = 160)
+
+for(i in seq_len(nrow(model_sums))) {
+  cat(paste0("\nModel ", model_sums$analysis[[i]], ":\n"))
+  cat("PRIOR:\n")
+  print(model_sums$prior_sum[[i]])
+  cat("\nPOSTERIOR:\n")
+  print(model_sums$posterior_sum[[i]])
+}
+
+```
+
